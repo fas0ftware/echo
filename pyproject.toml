@@ -1,0 +1,21 @@
+[project]
+name = "echobot"
+version = "0.1.0"
+description = "A Telegram bot that answers a small business's questions and books its appointments"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+echobot = "echobot.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["echobot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

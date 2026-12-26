@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Secrets never go into git
+.env
+.env.*
+token
+*.token
+
+# The real business and its appointments (names, phone numbers)
+echo.toml
+*.db
+*.db-*
