@@ -25,6 +25,8 @@ The whole conversation runs in your terminal: no token, no network, nothing kept
 2. Get a token from [@BotFather](https://t.me/BotFather) and put your own Telegram user number in `owners`.
 3. `ECHO_TOKEN=... python3 -m echobot echo.toml run`
 
+`python3 -m echobot --version` prints the installed version; it needs no settings file.
+
 ## What it does
 
 - **Bookings** with buttons: service, day, time, name, phone. Only times that are really free are offered, and the last check
