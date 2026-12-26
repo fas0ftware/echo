@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from echobot import __main__ as cli
+from echobot import __main__ as cli, __version__
 from echobot.book import Book
 from echobot.config import ConfigError, load, parse
 from echobot.match import answer, fold
@@ -230,3 +230,10 @@ def test_command_line(capsys, monkeypatch):
     assert cli.main([str(EXAMPLE), "chat"]) == 0 and "Which day?" in capsys.readouterr().out
     monkeypatch.delenv("ECHO_TOKEN", raising=False)
     assert cli.main([str(EXAMPLE), "run"]) == 1
+
+
+def test_version_needs_no_config(capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--version"])
+    assert e.value.code == 0
+    assert capsys.readouterr().out == f"echobot {__version__}\n"
