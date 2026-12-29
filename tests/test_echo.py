@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import stat
 import threading
 from datetime import date, datetime, timedelta, timezone
@@ -9,6 +10,7 @@ import pytest
 
 from echobot import __main__ as cli, __version__
 from echobot.book import Book
+from echobot.calendar import ics
 from echobot.config import ConfigError, load, parse
 from echobot.match import answer, fold
 from echobot.talk import PER_MINUTE, Reply, Talk
@@ -67,7 +69,7 @@ def test_two_people_one_slot(talk):
 
 def test_long_services_do_not_overlap(talk):
     long, t = talk.c.services[1], datetime(2026, 12, 21, 13, 30, tzinfo=talk.c.zone)
-    assert talk.book.add(1, long, t, "a", "1", NOW) == ""
+    assert talk.book.add(1, long, t, "a", "1", NOW) == ("", "")
     times = [f"{x:%H:%M}" for x in talk.book.free(talk.c.services[0], t.date(), NOW)]
     assert times == ["11:00", "11:30", "13:00", "14:30"]
     assert [f"{x:%H:%M}" for x in talk.book.free(long, t.date(), NOW)] == ["11:00"]
@@ -182,7 +184,8 @@ def server():
 
         def do_POST(self):
             method = self.path.split("/")[-1]
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.loads(raw) if self.headers["Content-Type"] == "application/json" else raw
             seen.append((method, body))
             queue = answers.get(method, [])
             code, data = queue.pop(0) if queue else (200, {"ok": True, "result": []})
@@ -225,11 +228,111 @@ def test_token_never_shows():
 
 def test_command_line(capsys, monkeypatch):
     assert cli.main([str(EXAMPLE), "check"]) == 0
-    lines = iter(["1", "1"])
+    lines = iter(["1", "1", "1"])
     monkeypatch.setattr("builtins.input", lambda _: next(lines, None) or (_ for _ in ()).throw(EOFError))
     assert cli.main([str(EXAMPLE), "chat"]) == 0 and "Which day?" in capsys.readouterr().out
     monkeypatch.delenv("ECHO_TOKEN", raising=False)
     assert cli.main([str(EXAMPLE), "run"]) == 1
+
+
+STAFF = [{"name": "Ayşe", "services": ["cut"]}, {"name": "Bo", "hours": {"mon": "11:00-13:30"}}]
+BOOK_1 = ("0555 123 45 67", "Yes, book it")
+
+
+@pytest.fixture
+def team():
+    c = config(staff=STAFF)
+    return Talk(c, Book(":memory:", c))
+
+
+def test_each_person_has_their_own_times(team):
+    assert flat(say(team, "Book", "Cut")[0]) == ["Anyone", "Ayşe", "Bo", "Stop"]
+    assert flat(say(team, "Bo")[0]) == ["Mon 21.12", "Mon 28.12", "Stop"], "Bo does not work on Tuesday"
+    assert flat(say(team, "Mon 21.12")[0]) == ["11:00", "11:30", "13:00", "Stop"], "own hours, inside the opening hours"
+    done = say(team, "13:00", "N", *BOOK_1)
+    assert "Cut (Bo)" in done[0].text and "Cut (Bo)" in done[1].text
+    assert "13:00" in flat(say(team, "Book", "Cut", "ayse", "Mon 21.12", chat=2)[0]), "the other one is still free"
+    assert "13:00" not in flat(say(team, "Book", "Cut", "Bo", "Mon 21.12", chat=3)[0])
+    assert flat(say(team, "Book", "Long", chat=4)[0])[0] == "Mon 21.12", "only Bo does it: nothing to choose"
+
+
+def test_anyone_gets_the_person_with_the_emptier_day(team):
+    book, cut, zone = team.book, team.c.services[0], team.c.zone
+    at = [datetime(2026, 12, 21, h, m, tzinfo=zone) for h, m in ((11, 0), (11, 30), (13, 0))]
+    assert [book.add(i, cut, t, "n", "1", NOW)[1] for i, t in enumerate(at)] == ["Ayşe", "Bo", "Ayşe"]
+    assert book.add(8, cut, at[0], "n", "1", NOW) == ("", "Bo")
+    assert book.add(9, cut, at[0], "n", "1", NOW) == ("taken", ""), "both are busy"
+    assert at[0] not in book.free(cut, at[0].date(), NOW)
+
+
+def test_one_person_can_be_away(team):
+    monday = date(2026, 12, 21)
+    assert "Bo is away on Mon 21.12" in say(team, "/close 2026-12-21 bo", chat=OWNER)[0].text
+    cut = team.c.services[0]
+    assert not team.book.free(cut, monday, NOW, "Bo") and team.book.free(cut, monday, NOW) and not team.book.is_closed(monday)
+    say(team, "/close 2026-12-28 BO", chat=OWNER)
+    full = say(team, "Book", "Cut", "Bo")[0]
+    assert full.text.startswith("Bo has no free time") and "Ayşe" in flat(full)
+    assert "is back" in say(team, "/open 2026-12-21 bo", chat=OWNER)[0].text and team.book.free(cut, monday, NOW, "Bo")
+    assert "/close 2026-12-31 Ayşe" in say(team, "/close 2026-12-21 nobody", chat=OWNER)[0].text
+    assert not team.book.is_closed(monday), "a wrong name must not close the whole day"
+
+
+@pytest.mark.parametrize("staff", ["x", [{"name": ""}], [{"name": "A"}, {"name": "a"}], [{"name": "Anyone"}], [{"name": "A", "services": ["Paint"]}],
+                                   [{"name": "A", "services": ["Cut"]}], [{"name": "A", "hours": {"monday": "9-5"}}], [{"name": "A", "hours": 5}]])
+def test_bad_staff_is_explained(staff):
+    with pytest.raises(ConfigError, match="staff"):
+        config(staff=staff)
+
+
+def test_a_book_from_version_0_1(tmp_path):
+    f, at = tmp_path / "echo.db", datetime(2026, 12, 21, 13, 0, tzinfo=config().zone)
+    old = sqlite3.connect(f)
+    old.execute("CREATE TABLE bookings (id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, service TEXT NOT NULL, start INTEGER NOT NULL, "
+                "finish INTEGER NOT NULL, name TEXT NOT NULL, phone TEXT NOT NULL, reminded INTEGER NOT NULL DEFAULT 0)")
+    old.execute("INSERT INTO bookings VALUES (1, 1, 'Cut', ?, ?, 'N', '1', 0)", (int(at.timestamp()), int(at.timestamp()) + 1800))
+    old.commit()
+    old.close()
+    for _ in range(2):          # opening it again changes nothing
+        book = Book(f, config(staff=STAFF))
+    assert [b["staff"] for b in book.on(at.date())] == [""]
+    assert at not in book.free(book.c.services[0], at.date(), NOW), "nobody knows whose it is, so everybody is busy"
+
+
+def unfold(raw):
+    return raw.decode().replace("\r\n ", "").split("\r\n")
+
+
+def test_calendar_file():
+    b = {"id": 3, "start": 1798020000, "finish": 1798021800, "service": "Cut; wash", "staff": "Ayşe", "name": "Ünal, " + "ş" * 60, "phone": "+90555"}
+    raw = ics("Bar\nber", [b], NOW)
+    assert all(len(x) <= 75 for x in raw.split(b"\r\n")) and raw.endswith(b"END:VCALENDAR\r\n") and b"\n" not in raw.replace(b"\r\n", b"")
+    lines = unfold(raw)
+    assert "SUMMARY:Cut\\; wash (Ayşe): Ünal\\, " + "ş" * 60 in lines and "X-WR-CALNAME:Bar\\nber" in lines
+    assert "DTSTART:20261223T100000Z" in lines and "DTEND:20261223T103000Z" in lines and "UID:3-1798020000@echobot" in lines
+
+
+def test_owner_asks_for_the_calendar(team, server):
+    assert say(team, "/calendar", chat=OWNER)[0].file is None
+    say(team, "Book", "Cut", "Bo", "Mon 21.12", "13:00", "Ada L", *BOOK_1)
+    assert say(team, "/calendar ayse", chat=OWNER)[0].file is None
+    assert all(r.file is None for r in say(team, "/calendar", chat=1)), "a customer never gets the list"
+    reply = say(team, "/calendar bo", chat=OWNER)[0]
+    assert "SUMMARY:Cut (Bo): Ada L" in unfold(reply.file[1])
+    bot, seen, _ = server
+    bot.send(reply)
+    method, body = seen[-1]
+    assert method == "sendDocument" and reply.file[1] in body and b'name="chat_id"\r\n\r\n99\r\n' in body and b'filename="bookings.ics"' in body
+
+
+def test_calendar_from_the_command_line(tmp_path, capsys):
+    db, out = tmp_path / "echo.db", tmp_path / "b.ics"
+    assert cli.main([str(EXAMPLE), "ics", "--db", str(db), "--out", str(out)]) == 1 and not db.exists()
+    Book(db, load(EXAMPLE))
+    out.write_text("old")
+    out.chmod(0o644)
+    assert cli.main([str(EXAMPLE), "ics", "--db", str(db), "--out", str(out)]) == 0 and "0 bookings" in capsys.readouterr().out
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600 and out.read_bytes().startswith(b"BEGIN:VCALENDAR")
 
 
 def test_version_needs_no_config(capsys):
