@@ -24,7 +24,7 @@ jobs:
       - name: Demo smoke test
         run: |
           python -m echobot example.toml check
-          printf '1\n1\n' | python -m echobot example.toml chat | grep -q "Which day"
+          printf '1\n1\n1\n' | python -m echobot example.toml chat | grep -q "Which day"
 
   security:
     runs-on: ubuntu-latest
