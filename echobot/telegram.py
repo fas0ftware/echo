@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import secrets
 import time
 import urllib.error
 import urllib.request
@@ -26,7 +27,10 @@ class Telegram:
         self._url = f"{base}/bot{token}/"      # holds the token: must never appear in an error or a log
 
     def call(self, method: str, seconds: float = 15, /, **params):
-        req = urllib.request.Request(self._url + method, json.dumps(params).encode(), {"Content-Type": "application/json"})
+        return self._post(method, json.dumps(params).encode(), "application/json", seconds)
+
+    def _post(self, method: str, body: bytes, kind: str, seconds: float):
+        req = urllib.request.Request(self._url + method, body, {"Content-Type": kind})
         try:
             with urllib.request.urlopen(req, timeout=seconds) as r:  # nosec B310 - fixed https address
                 data = json.loads(r.read(20_000_000))
@@ -43,11 +47,22 @@ class Telegram:
         return data.get("result") if isinstance(data, dict) else None
 
     def send(self, reply: Reply) -> None:
+        if reply.file:
+            return self._send_file(reply)
         # no parse_mode: what people type is shown as it is, never as formatting
         params = {"chat_id": reply.chat, "text": reply.text[:4000]}
         if reply.buttons:
             params["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in reply.buttons], "resize_keyboard": True}
         self.call("sendMessage", **params)
+
+    def _send_file(self, reply: Reply) -> None:
+        name, data = reply.file or ("", b"")
+        edge = secrets.token_hex(16)
+        parts = [f'--{edge}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                 for k, v in (("chat_id", reply.chat), ("caption", reply.text[:1000]))]
+        head = f'--{edge}\r\nContent-Disposition: form-data; name="document"; filename="{name}"\r\nContent-Type: text/calendar\r\n\r\n'
+        body = b"".join([*parts, head.encode(), data, f"\r\n--{edge}--\r\n".encode()])
+        self._post("sendDocument", body, f"multipart/form-data; boundary={edge}", 30)
 
 
 def message_of(update) -> tuple[int, str, str] | None:

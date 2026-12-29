@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from .book import MAX_OPEN, Book
+from .calendar import ics
 from .config import Config
 from .match import answer, fold
 from .words import DAY_NAMES, WORDS
@@ -21,6 +22,7 @@ class Reply:
     chat: int
     text: str
     buttons: list = field(default_factory=list)      # rows of button texts
+    file: tuple | None = None                        # (name, bytes) to send along
 
 
 class Talk:
@@ -45,8 +47,12 @@ class Talk:
     def rows(items: list[str], wide: int) -> list:
         return [items[i:i + wide] for i in range(0, len(items), wide)]
 
+    @staticmethod
+    def what(service: str, staff: str) -> str:
+        return f"{service} ({staff})" if staff else service
+
     def about(self, b: dict) -> dict:
-        return {"service": b["service"], "when": self.when(self.book.at(b["start"])), "who": b["name"], "phone": b["phone"]}
+        return {"service": self.what(b["service"], b["staff"]), "when": self.when(self.book.at(b["start"])), "who": b["name"], "phone": b["phone"]}
 
     def tell_owners(self, text: str) -> list[Reply]:
         return [Reply(o, text) for o in self.c.owners]
@@ -111,7 +117,7 @@ class Talk:
         found = self.book.mine(chat, now)
         if not found:
             return [Reply(chat, self.w["none"], self.menu())]
-        return [Reply(chat, self.w["list"], [[f"{self.w['cancel']} #{b['id']} {b['service']}, {self.when(self.book.at(b['start']))}"] for b in found] + self.menu())]
+        return [Reply(chat, self.w["list"], [[f"{self.w['cancel']} #{b['id']} {self.what(b['service'], b['staff'])}, {self.when(self.book.at(b['start']))}"] for b in found] + self.menu())]
 
     def cancel(self, chat, booking, now) -> list[Reply]:
         b = self.book.cancel(chat, booking, now)
@@ -134,15 +140,20 @@ class Talk:
         stop, text, rows = [[self.w["back"]]], "", []
         if s["at"] == "service":
             text, rows = self.w["which"], self.rows([x.name for x in self.c.services], 2)
+        elif s["at"] == "staff":
+            text, rows = self.w["staff"], [[self.w["anyone"]]] + self.rows([p.name for p in self.c.who_does(s["service"])], 2)
         elif s["at"] == "day":
-            days = self.book.days(s["service"], now)
+            days = self.book.days(s["service"], now, s["staff"])
+            if not days and s["staff"] and len(self.c.who_does(s["service"])) > 1:
+                s["at"] = "staff"
+                return self.ask(chat, now, self.w["busy"].format(who=s["staff"]))
             if not days:
                 self.open.pop(chat)
                 return Reply(chat, self.w["full"], self.menu())
             s["days"] = {self.day(d): d for d in days}
             text, rows = self.w["day"], self.rows(list(s["days"]), 3)
         elif s["at"] == "time":
-            s["times"] = {f"{t:%H:%M}": t for t in self.book.free(s["service"], s["day"], now)}
+            s["times"] = {f"{t:%H:%M}": t for t in self.book.free(s["service"], s["day"], now, s["staff"])}
             if not s["times"]:
                 s["at"] = "day"
                 return self.ask(chat, now, self.w["taken"])
@@ -150,7 +161,7 @@ class Talk:
         elif s["at"] in ("name", "phone"):
             text = self.w[s["at"]]
         else:
-            text = self.w["check"].format(service=s["service"].name, when=self.when(s["time"]), who=s["name"], phone=s["phone"])
+            text = self.w["check"].format(service=self.what(s["service"].name, s["staff"]), when=self.when(s["time"]), who=s["name"], phone=s["phone"])
             rows = [[self.w["yes"]]]
         return Reply(chat, f"{before}\n\n{text}" if before else text, rows + stop)
 
@@ -160,6 +171,13 @@ class Talk:
         if at == "service":
             pick = next((x for x in self.c.services if fold(x.name) == said), None)
             following = "day"
+            if pick:
+                people = self.c.who_does(pick)
+                s["staff"] = people[0].name if len(people) == 1 else ""       # "" is anyone
+                following = "staff" if len(people) > 1 else "day"
+        elif at == "staff":
+            names = {fold(p.name): p.name for p in self.c.who_does(s["service"])} | {fold(self.w["anyone"]): ""}
+            pick, following = names.get(said), "day"
         elif at == "day":
             pick, following = next((d for k, d in s["days"].items() if fold(k) == said), None), "time"
         elif at == "time":
@@ -182,14 +200,14 @@ class Talk:
         return [self.ask(chat, now)]
 
     def finish(self, chat, s, now) -> list[Reply]:
-        problem = self.book.add(chat, s["service"], s["time"], s["name"], s["phone"], now)
+        problem, person = self.book.add(chat, s["service"], s["time"], s["name"], s["phone"], now, s["staff"])
         if problem == "taken":
             s["at"] = "time"
             return [self.ask(chat, now, self.w["taken"])]
         self.open.pop(chat)
         if problem:
             return [Reply(chat, self.w["many"].format(n=MAX_OPEN), self.menu())]
-        facts = {"service": s["service"].name, "when": self.when(s["time"]), "who": s["name"], "phone": s["phone"]}
+        facts = {"service": self.what(s["service"].name, person), "when": self.when(s["time"]), "who": s["name"], "phone": s["phone"]}
         return [Reply(chat, self.w["done"].format(**facts), self.menu())] + self.tell_owners(self.w["o_new"].format(**facts))
 
     # ---------- the owner ----------
@@ -198,17 +216,38 @@ class Talk:
         if command in ("/today", "/bugun", "/tomorrow", "/yarin"):
             day = now.date() + timedelta(days=command in ("/tomorrow", "/yarin"))
             found = self.book.on(day)
-            lines = [f"{self.book.at(b['start']):%H:%M} {b['service']}: {b['name']}, {b['phone']}" for b in found]
+            lines = [f"{self.book.at(b['start']):%H:%M} {self.what(b['service'], b['staff'])}: {b['name']}, {b['phone']}" for b in found]
             return [Reply(chat, "\n".join([self.day(day), *lines]) if lines else self.w["o_none"].format(day=self.day(day)))]
         if command in ("/close", "/kapat", "/open", "/ac"):
+            text, _, name = rest.strip().partition(" ")
+            person = self.person(name)
             try:
-                day = date.fromisoformat(rest.strip())
+                day = date.fromisoformat(text)
             except ValueError:
-                return [Reply(chat, self.w["o_help"])]
+                return [self.help(chat)]
+            if name and not person:
+                return [self.help(chat)]
             shut = command in ("/close", "/kapat")
+            if person:
+                self.book.set_away(day, person, shut)
+                n = sum(b["staff"] == person for b in self.book.on(day))
+                return [Reply(chat, self.w["o_away" if shut else "o_back"].format(who=person, day=self.day(day), n=n))]
             self.book.close_day(day, shut)
             return [Reply(chat, self.w["o_closed" if shut else "o_open"].format(day=self.day(day), n=len(self.book.on(day))))]
-        return [Reply(chat, self.w["o_help"])] if command in ("/owner", "/yonetim") else []
+        if command in ("/calendar", "/takvim"):
+            person = self.person(rest)
+            if rest.strip() and not person:
+                return [self.help(chat)]
+            found = self.book.coming(now, person)
+            return [Reply(chat, self.w["o_file"].format(n=len(found)), file=("bookings.ics", ics(self.c.name, found, now)) if found else None)]
+        return [self.help(chat)] if command in ("/owner", "/yonetim") else []
+
+    def person(self, name: str) -> str:
+        return next((p.name for p in self.c.staff if name.strip() and fold(p.name) == fold(name.strip())), "")
+
+    def help(self, chat) -> Reply:
+        text, first = self.w["o_help"], self.c.staff[0].name
+        return Reply(chat, f"{text}\n{self.w['o_staff'].format(example=text.splitlines()[1] + ' ' + first)}" if first else text)
 
     def reminders(self, now: datetime) -> list[Reply]:
         return [Reply(b["chat"], self.w["remind"].format(**self.about(b))) for b in self.book.due_reminders(now)]

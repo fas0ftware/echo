@@ -9,6 +9,9 @@ from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .match import fold
+from .words import WORDS
+
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
@@ -24,6 +27,16 @@ class Service:
 
 
 @dataclass
+class Staff:
+    name: str                      # "" is the business itself, when no staff are listed
+    services: tuple = ()           # names; empty means all
+    hours: dict = field(default_factory=dict)      # already cut down to the opening hours
+
+    def does(self, service: Service) -> bool:
+        return not self.services or service.name in self.services
+
+
+@dataclass
 class Config:
     name: str
     lang: str = "en"
@@ -36,6 +49,10 @@ class Config:
     hours: dict = field(default_factory=dict)      # weekday 0-6 -> [(minute, minute)]
     services: list = field(default_factory=list)
     faq: list = field(default_factory=list)        # (questions, answer)
+    staff: list = field(default_factory=list)      # never empty after parse()
+
+    def who_does(self, service: Service) -> list[Staff]:
+        return [p for p in self.staff if p.does(service)]
 
 
 def _text(value, what: str, limit: int) -> str:
@@ -67,6 +84,38 @@ def _spans(value, what: str) -> list[tuple[int, int]]:
     return out
 
 
+def _overlap(mine: list, business: list) -> list[tuple[int, int]]:
+    return [(max(a, x), min(b, y)) for a, b in mine for x, y in business if max(a, x) < min(b, y)]
+
+
+def _hours(value, what: str) -> dict:
+    if not isinstance(value, dict) or set(value) - set(DAYS):
+        raise ConfigError(f"{what}: use " + ", ".join(DAYS))
+    return {DAYS.index(k): _spans(v, f"{what}.{k}") for k, v in value.items()}
+
+
+def _staff(people, c: Config) -> list[Staff]:
+    if not isinstance(people, list) or not all(isinstance(p, dict) for p in people):
+        raise ConfigError("staff is written as [[staff]]")
+    if not people:
+        return [Staff("", (), c.hours)]
+    names, out, seen = {fold(s.name): s.name for s in c.services}, [], {fold(WORDS[c.lang][k]) for k in ("anyone", "back")}
+    for p in people:
+        name = _text(p.get("name"), "staff.name", 40)
+        if fold(name) in seen:
+            raise ConfigError(f"staff: the name {name} is used twice, or is one of the buttons")
+        seen.add(fold(name))
+        does = p.get("services", [])
+        if not isinstance(does, list) or not all(isinstance(x, str) and fold(x) in names for x in does):
+            raise ConfigError(f"staff.services of {name}: use the names under [[services]]")
+        own = _hours(p["hours"], f"staff.hours of {name}") if "hours" in p else c.hours
+        out.append(Staff(name, tuple(names[fold(x)] for x in does), {d: _overlap(spans, c.hours.get(d, [])) for d, spans in own.items()}))
+    for s in c.services:
+        if not any(p.does(s) for p in out):
+            raise ConfigError(f"staff: nobody does {s.name}")
+    return out
+
+
 def parse(data: dict) -> Config:
     c = Config(_text(data.get("name"), "name", 80))
     c.lang = data.get("lang", "en")
@@ -84,10 +133,7 @@ def parse(data: dict) -> Config:
     c.notice_minutes = _whole(data.get("notice_minutes", 60), "notice_minutes", 0, 10080)
     c.step = _whole(data.get("step_minutes", 30), "step_minutes", 5, 240)
     c.keep_days = _whole(data.get("keep_days", 30), "keep_days", 1, 3650)
-    hours = data.get("hours", {})
-    if not isinstance(hours, dict) or set(hours) - set(DAYS):
-        raise ConfigError("hours: use " + ", ".join(DAYS))
-    c.hours = {DAYS.index(k): _spans(v, f"hours.{k}") for k, v in hours.items()}
+    c.hours = _hours(data.get("hours", {}), "hours")
     services, faq = data.get("services", []), data.get("faq", [])
     if not all(isinstance(x, list) and all(isinstance(e, dict) for e in x) for x in (services, faq)):
         raise ConfigError("services and faq are written as [[services]] and [[faq]]")
@@ -96,6 +142,7 @@ def parse(data: dict) -> Config:
                                   str(s.get("price", ""))[:30]))
     if len({s.name.casefold() for s in c.services}) != len(c.services):
         raise ConfigError("services: two of them have the same name")
+    c.staff = _staff(data.get("staff", []), c)
     for f in faq:
         asked = f.get("ask")
         if not isinstance(asked, list) or not asked:
